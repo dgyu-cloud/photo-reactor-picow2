@@ -1,0 +1,2 @@
+received_at,is_running,temp_pv,temp_sp,o2_conc,peltier_pwm,humidity,temp_air
+2026-11-30T14:37:32.682+09:00,True,25.2,25.0,20.8,42,48.5,23.4

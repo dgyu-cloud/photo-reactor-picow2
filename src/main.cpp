@@ -5,10 +5,10 @@
 #include <MQTT.h>
 #include <WiFi.h>
 #include <Wire.h>
-#include <atomic>
 #include <pico/mutex.h>
 #include "temperature_ui.h"
 #include "oxygen_sensor.h"
+#include "sht3x_sensor.h"
 
 // Startup defaults and selectable temperature range (degrees C).
 constexpr bool DEFAULT_EXPERIMENT_RUNNING = false;
@@ -34,6 +34,9 @@ constexpr uint8_t ENCODER_DT_PIN = 7;
 constexpr uint8_t ENCODER_SW_PIN = 8;
 constexpr int ENCODER_DIRECTION = 1; // Set to -1 if clockwise decreases.
 constexpr unsigned long DISPLAY_INTERVAL_MS = 100;
+constexpr unsigned long I2C_WRITE_TIMEOUT_MS = 10;
+constexpr uint8_t DISPLAY_WIDTH = 128;
+constexpr uint8_t DISPLAY_HEIGHT = 64;
 constexpr unsigned long BUTTON_DEBOUNCE_MS = 30;
 
 // User settings: temperature in degrees C; PID time units are seconds.
@@ -57,11 +60,11 @@ bool experimentSelected = false;
 bool isRunning = DEFAULT_EXPERIMENT_RUNNING;
 RotaryDecoder rotary;
 volatile int pendingEncoderSteps = 0;
-Adafruit_SSD1306 display(128, 64, &Wire, -1);
-bool displayReady = false;
+Adafruit_SSD1306 display(DISPLAY_WIDTH, DISPLAY_HEIGHT, &Wire, -1);
+uint8_t displayAddress = 0;
 OxygenSensor oxygen;
+Sht3xSensor airSensor;
 double lastPowerPercent = 0.0;
-double currentTemperatureC = NAN;
 unsigned long lastDisplayMs = 0;
 bool buttonRaw = HIGH;
 bool buttonStable = HIGH;
@@ -79,19 +82,35 @@ constexpr char REACTOR_MAP_PATH[] = "/reactors.ini";
 constexpr size_t MAX_REACTOR_NAME_LENGTH = 32;
 constexpr unsigned long MQTT_PUBLISH_INTERVAL_MS = 5000;
 constexpr unsigned long MQTT_RETRY_INTERVAL_MS = 10000;
+constexpr unsigned long CONTROL_SAMPLE_MAX_AGE_MS = 500;
 
-struct Telemetry {
+struct ControlSample {
+  unsigned long sampledAt;
   bool isRunning;
+  bool experimentSelected;
+  bool targetVisible;
   double temperatureC;
   double targetC;
-  double oxygenPercent;
+  double displayedTargetC;
   double pwmPercent;
 };
 
-// Core 1 updates this snapshot. Core 0 copies it before any network operation.
-auto_init_mutex(telemetryMutex);
-Telemetry latestTelemetry{};
-bool hasTelemetry = false;
+// Core 1 publishes control and UI state. Core 0 owns I2C and MQTT.
+auto_init_mutex(controlMutex);
+ControlSample latestControl{};
+bool hasControlSample = false;
+
+bool copyControlSample(ControlSample &sample) {
+  if (!mutex_try_enter(&controlMutex, nullptr)) return false;
+  sample = latestControl;
+  const bool ready = hasControlSample;
+  mutex_exit(&controlMutex);
+  return ready;
+}
+
+bool controlSampleIsFresh(const ControlSample &sample, unsigned long now) {
+  return now - sample.sampledAt <= CONTROL_SAMPLE_MAX_AGE_MS;
+}
 
 WiFiClient transport;
 MQTTClient mqtt(256);
@@ -101,7 +120,7 @@ const char *reactorMapStatus = "LittleFS unavailable";
 unsigned long lastPublishMs = 0;
 unsigned long lastWifiAttemptMs = 0;
 unsigned long lastBrokerAttemptMs = 0;
-std::atomic<bool> wifiConnected{false};
+bool wifiConnected = false;
 
 String findReactorName(File &map, const char *chipId) {
   constexpr char nameCharacters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
@@ -156,18 +175,26 @@ void formatSensorValue(char (&value)[16], double reading) {
   strcpy(value, "null");
 }
 
-void publishTelemetry(const Telemetry &sample) {
+void publishTelemetry(const ControlSample &sample, unsigned long now) {
+  const bool controlFresh = controlSampleIsFresh(sample, now);
+  const auto air = airSensor.reading(now);
   char temperature[16];
   char oxygenValue[16];
-  formatSensorValue(temperature, sample.temperatureC);
-  formatSensorValue(oxygenValue, sample.oxygenPercent);
+  char pwm[16];
+  char tempAir[16];
+  char humidity[16];
+  formatSensorValue(temperature, controlFresh ? sample.temperatureC : NAN);
+  formatSensorValue(oxygenValue, oxygen.reading(now));
+  formatSensorValue(pwm, controlFresh ? sample.pwmPercent : NAN);
+  formatSensorValue(tempAir, air.tempAirC);
+  formatSensorValue(humidity, air.humidity);
 
-  char payload[160];
+  char payload[192];
   const int length = snprintf(payload, sizeof(payload),
       "{\"is_running\":%s,\"temp_pv\":%s,\"temp_sp\":%.2f,"
-      "\"o2_conc\":%s,\"peltier_pwm\":%.2f}",
+      "\"o2_conc\":%s,\"peltier_pwm\":%s,\"humidity\":%s,\"temp_air\":%s}",
       sample.isRunning ? "true" : "false", temperature, sample.targetC,
-      oxygenValue, sample.pwmPercent);
+      oxygenValue, pwm, humidity, tempAir);
   if (length <= 0 || static_cast<size_t>(length) >= sizeof(payload)) {
     if (Serial) Serial.println("[MQTT] Publish failed: JSON formatting error");
     return;
@@ -185,9 +212,9 @@ void publishTelemetry(const Telemetry &sample) {
 // Wi-Fi joins, TCP connections, and QoS 1 acknowledgements wait on core 0.
 void pollMqtt() {
   const unsigned long now = millis();
-  const bool hadWifi = wifiConnected.load(std::memory_order_relaxed);
+  const bool hadWifi = wifiConnected;
   const bool connectedToWifi = WiFi.connected();
-  wifiConnected.store(connectedToWifi, std::memory_order_relaxed);
+  wifiConnected = connectedToWifi;
   if (!connectedToWifi) {
     if (hadWifi) {
       transport.stop();
@@ -221,14 +248,11 @@ void pollMqtt() {
   }
   if (millis() - lastPublishMs < MQTT_PUBLISH_INTERVAL_MS) return;
 
-  if (!mutex_try_enter(&telemetryMutex, nullptr)) return;
-  const Telemetry sample = latestTelemetry;
-  const bool ready = hasTelemetry;
-  mutex_exit(&telemetryMutex);
-  if (!ready) return;
+  ControlSample sample;
+  if (!copyControlSample(sample)) return;
 
   lastPublishMs = millis();
-  publishTelemetry(sample);
+  publishTelemetry(sample, lastPublishMs);
 }
 }  // namespace
 
@@ -296,15 +320,39 @@ void drawExperimentSpinner(unsigned long now) {
   }
 }
 
-void updateDisplay(unsigned long now) {
-  if (!displayReady || now - lastDisplayMs < DISPLAY_INTERVAL_MS) return;
+void writeDisplayFrame() {
+  // SSD1306 horizontal addressing. Stop sending this frame at the first error.
+  constexpr uint8_t addressWindow[] = {
+      0x00, SSD1306_PAGEADDR, 0, DISPLAY_HEIGHT / 8 - 1,
+      SSD1306_COLUMNADDR, 0, DISPLAY_WIDTH - 1};
+  Wire.setClock(400000);
+  Wire.beginTransmission(displayAddress);
+  Wire.write(addressWindow, sizeof(addressWindow));
+  if (Wire.endTransmission() == 0) {
+    const uint8_t *page = display.getBuffer();
+    for (uint8_t index = 0; index < DISPLAY_HEIGHT / 8; ++index, page += DISPLAY_WIDTH) {
+      Wire.beginTransmission(displayAddress);
+      Wire.write(uint8_t{0x40});
+      Wire.write(page, DISPLAY_WIDTH);
+      if (Wire.endTransmission() != 0) break;
+    }
+  }
+  Wire.setClock(100000);
+}
+
+void updateDisplay() {
+  const unsigned long now = millis();
+  if (!displayAddress || now - lastDisplayMs < DISPLAY_INTERVAL_MS) return;
+  ControlSample sample;
+  if (!copyControlSample(sample)) return;
+  const bool controlFresh = controlSampleIsFresh(sample, millis());
   lastDisplayMs = now;
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
   display.drawFastVLine(64, 0, 64, SSD1306_WHITE);
   display.drawFastHLine(0, 31, 128, SSD1306_WHITE);
-  display.drawRect(experimentSelected ? 64 : 0, 31,
-                   experimentSelected ? 64 : 65, 33, SSD1306_WHITE);
+  display.drawRect(sample.experimentSelected ? 64 : 0, 31,
+                   sample.experimentSelected ? 64 : 65, 33, SSD1306_WHITE);
   const auto printReading = [](double reading, int16_t x, int16_t y, int decimals) {
     char value[16];
     if (isfinite(reading)) {
@@ -319,33 +367,34 @@ void updateDisplay(unsigned long now) {
   display.setTextSize(1);
   display.setCursor(3, 3);
   display.print("CURRENT C");
-  printReading(currentTemperatureC, 3, 13, 1);
+  printReading(controlFresh ? sample.temperatureC : NAN, 3, 13, 1);
 
   display.setTextSize(1);
   display.setCursor(3, 35);
   display.print("TARGET C");
-  if (ui.targetVisible(now)) {
-    printReading(ui.editing ? ui.draftHalfC * 0.5 : ui.targetC(), 3, 45, 1);
+  if (sample.targetVisible || !controlFresh) {
+    printReading(controlFresh ? sample.displayedTargetC : sample.targetC, 3, 45, 1);
   }
 
   display.setTextSize(1);
   display.setCursor(68, 3);
   display.print("O2 (%)");
-  printReading(oxygen.percent, 68, 13, 2);
-  drawWifiIcon(wifiConnected.load(std::memory_order_relaxed));
+  printReading(oxygen.reading(now), 68, 13, 2);
+  drawWifiIcon(wifiConnected);
 
   display.setTextSize(1);
   display.setCursor(68, 35);
   display.print("EXPERIMENT");
   display.setTextSize(1, 2);
   display.setCursor(68, 45);
-  display.print(isRunning ? "ON EXP" : "OFF EXP");
-  if (isRunning) drawExperimentSpinner(now);
-  display.display();
+  display.print(controlFresh ? (sample.isRunning ? "ON EXP" : "OFF EXP") : "ERROR");
+  if (controlFresh && sample.isRunning) drawExperimentSpinner(now);
+  writeDisplayFrame();
 }
 
 void setupDisplay() {
   Wire.begin();
+  Wire.setTimeout(I2C_WRITE_TIMEOUT_MS, true);
   // SSD1306 begin() does not test for a connected panel. Probe first.
   for (const uint8_t address : {0x3C, 0x3D}) {
     Wire.beginTransmission(address);
@@ -353,14 +402,13 @@ void setupDisplay() {
     // OLEDs. Send a valid display-off command to check the write ACK instead.
     Wire.write(0x00);
     Wire.write(SSD1306_DISPLAYOFF);
-    if (Wire.endTransmission() == 0) {
-      displayReady = display.begin(SSD1306_SWITCHCAPVCC, address, false, false);
-      break;
+    if (Wire.endTransmission() == 0 &&
+        display.begin(SSD1306_SWITCHCAPVCC, address, false, false)) {
+      displayAddress = address;
+      display.setRotation(0);
+      display.setTextWrap(false);
+      return;
     }
-  }
-  if (displayReady) {
-    display.setRotation(0); // Rotate 180 degrees for the mounted panel.
-    display.setTextWrap(false);
   }
 }
 
@@ -398,6 +446,7 @@ double calculatePid(double temperatureC, double dtSeconds) {
 
 void setup() {
   Serial.begin(115200);
+  setupDisplay();
   const char *chipId = rp2040.getChipID();
   configureMqttTopic(chipId);
   if (!MQTT_ENABLED) return;
@@ -422,12 +471,22 @@ void loop() {
     }
   }
   monitorWasOpen = monitorOpen;
+  oxygen.update(millis());
+  if (oxygen.readPending()) {
+    // Poll DMA promptly and leave the shared bus free of other transfers.
+    delay(1);
+    return;
+  }
+  airSensor.update(millis());
+  updateDisplay();
   if (MQTT_ENABLED) pollMqtt();
   delay(20);
 }
 
 void setup1() {
   thermocouple.begin();
+  // An unplugged data line reads all ones, which the MAX31855 library flags.
+  pinMode(MAX31855_DO_PIN, INPUT_PULLUP);
 
   pinMode(MOTOR_INA_PIN, OUTPUT);
   pinMode(MOTOR_INB_PIN, OUTPUT);
@@ -445,14 +504,12 @@ void setup1() {
   buttonRaw = buttonStable = digitalRead(ENCODER_SW_PIN);
   attachInterrupt(digitalPinToInterrupt(ENCODER_CLK_PIN), encoderChanged, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENCODER_DT_PIN), encoderChanged, CHANGE);
-  setupDisplay();
   lastSampleMs = millis();
 }
 
 void loop1() {
   const unsigned long now = millis();
   updateControls(now);
-  oxygen.update(now);
   const unsigned long elapsedMs = now - lastSampleMs;
   if (elapsedMs < SAMPLE_INTERVAL_MS) {
     return;
@@ -460,20 +517,20 @@ void loop1() {
   lastSampleMs = now;
 
   const double temperatureC = thermocouple.readCelsius();
-  currentTemperatureC = temperatureC;
   if (!isfinite(temperatureC)) {
     setPower(0.0);
+    
     integralPercent = 0.0;
     hasPreviousTemperature = false;
   } else {
     setPower(calculatePid(temperatureC, elapsedMs / 1000.0));
   }
 
-  if (MQTT_ENABLED && mutex_try_enter(&telemetryMutex, nullptr)) {
-    latestTelemetry = {isRunning, currentTemperatureC, ui.targetC(), oxygen.percent, lastPowerPercent};
-    hasTelemetry = true;
-    mutex_exit(&telemetryMutex);
+  if (mutex_try_enter(&controlMutex, nullptr)) {
+    latestControl = {millis(), isRunning, experimentSelected, ui.targetVisible(now),
+                     temperatureC, ui.targetC(),
+                     ui.editing ? ui.draftHalfC * 0.5 : ui.targetC(), lastPowerPercent};
+    hasControlSample = true;
+    mutex_exit(&controlMutex);
   }
-  // I2C display update after control calculation.
-  updateDisplay(millis());
 }

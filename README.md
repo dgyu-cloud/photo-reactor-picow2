@@ -33,9 +33,11 @@ shows the Chip ID and selected topic.
 
 ## Control and MQTT
 
-Core 1 owns the sensors, encoder, OLED, and PID. Core 0 owns Wi-Fi and MQTT.
-The controller shares the latest telemetry snapshot with the communications
-core. Wi-Fi reconnects and broker acknowledgements run on core 0.
+Core 1 reads the thermocouple, handles the encoder, and updates PID and PWM.
+Core 0 handles the OLED, the oxygen sensor, Wi-Fi and MQTT. The cores share a
+timestamped control snapshot. An I2C error can interrupt the display or oxygen
+reading while temperature control continues. If the thermocouple reports a
+fault, the controller sets PWM to zero until it gets a valid temperature.
 
 Turn the encoder to select `TARGET C` or `EXPERIMENT`. Press on `TARGET C` to
 start editing, turn to adjust the blinking setpoint, and press again to apply
@@ -54,9 +56,13 @@ QoS 1 with retain disabled. A reconnect resumes with current readings.
 | `temp_pv` | Measured temperature in ?C, or `null` on sensor error |
 | `temp_sv` | Confirmed setpoint in ?C |
 | `o2_conc` | O? concentration in percent, or `null` on sensor error |
-| `peltier_pwm` | Peltier PWM in percent |
+| `peltier_pwm` | Peltier PWM in percent, or `null` if the control snapshot is stale |
+| `humidity` | SHT3x relative humidity in %RH, or `null` if unavailable |
+| `temp_air` | SHT3x air temperature in degrees Celsius, or `null` if unavailable |
 
 ## Sensor diagnostics
 
 The separate `sensor-debug` environment probes the sensors and OLED with motor
 output off. Use `pio run -e sensor-debug -t upload` to load it over USB.
+The serial monitor at 115200 baud shows SHT3x readings from I2C address `0x44`
+in the diagnostic output or in the main firmware's MQTT publish log.

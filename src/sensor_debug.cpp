@@ -5,11 +5,13 @@
 #include <Adafruit_SSD1306.h>
 #include <Wire.h>
 #include "oxygen_sensor.h"
+#include "sht3x_sensor.h"
 
 namespace {
 Adafruit_MAX31855 thermocouple(18, 17, 16); // CLK, CS, DO
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 OxygenSensor oxygen;
+Sht3xSensor airSensor;
 bool found[128] = {};
 bool displayReady = false;
 uint32_t lastReport = 0;
@@ -64,7 +66,17 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
   oxygen.update(now);
+  if (oxygen.readPending()) return;
   if (Serial.available() && Serial.read() == 's') scanBus();
+  if (airSensor.update(millis())) {
+    const auto air = airSensor.reading(millis());
+    if (isfinite(air.tempAirC)) {
+      Serial.printf("[DBG] SHT3x addr=0x44 humidity=%.2f %%RH temp_air=%.2f C\n",
+                    air.humidity, air.tempAirC);
+    } else {
+      Serial.println("[DBG] SHT3x addr=0x44 humidity=null temp_air=null");
+    }
+  }
   if (now - lastReport < 2000) return;
   lastReport = now;
   ledOn = !ledOn;
