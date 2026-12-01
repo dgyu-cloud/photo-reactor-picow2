@@ -1,113 +1,139 @@
-// Standalone hardware diagnostic: pio run -e sensor-debug -t upload
-// No PID or encoder interrupts. Motor PWM stays off throughout this sketch.
-#include <Arduino.h>
+// Standalone Rev.M hardware diagnostic. Peltier and LED outputs stay disabled.
 #include <Adafruit_MAX31855.h>
-#include <Adafruit_SSD1306.h>
-#include <Wire.h>
+#include <driver/gpio.h>
+#include "board_rev_m.h"
 #include "oxygen_sensor.h"
+#include "rev_m_display.h"
 #include "sht3x_sensor.h"
 
 namespace {
-Adafruit_MAX31855 thermocouple(18, 17, 16); // CLK, CS, DO
-Adafruit_SSD1306 display(128, 64, &Wire, -1);
+Adafruit_MAX31855 thermocouple(RevM::MAX31855_CLK, RevM::MAX31855_CS,
+                              RevM::MAX31855_DO);
 OxygenSensor oxygen;
 Sht3xSensor airSensor;
-bool found[128] = {};
+RevMDisplay display;
+bool i2cReady = false;
 bool displayReady = false;
 uint32_t lastReport = 0;
-bool ledOn = false;
+uint32_t tachEdges = 0;
+portMUX_TYPE tachMutex = portMUX_INITIALIZER_UNLOCKED;
+
+void onTachEdge() {
+  portENTER_CRITICAL_ISR(&tachMutex);
+  ++tachEdges;
+  portEXIT_CRITICAL_ISR(&tachMutex);
+}
 
 void scanBus() {
-  Serial.println("[DBG] I2C scan begin (SDA=GP4, SCL=GP5)");
-  for (uint8_t address = 1; address < 127; ++address) {
+  Serial.printf("[DBG] Idle I2C SDA GPIO%u=%d SCL GPIO%u=%d\n",
+                RevM::I2C_SDA, gpio_get_level(static_cast<gpio_num_t>(RevM::I2C_SDA)),
+                RevM::I2C_SCL, gpio_get_level(static_cast<gpio_num_t>(RevM::I2C_SCL)));
+  Serial.print("[DBG] I2C ACK:");
+  bool found = false;
+  for (uint8_t address = 0x08; address <= 0x77; ++address) {
     Wire.beginTransmission(address);
-    found[address] = Wire.endTransmission() == 0;
+    if (Wire.endTransmission() != 0) continue;
+    Serial.printf(" 0x%02X", address);
+    found = true;
   }
-  Serial.println("[DBG] I2C scan done");
+  if (!found) Serial.print(" none");
+  Serial.println();
+}
+
+void testDisplay(uint8_t mode) {
+  displayReady = display.initPanel(mode);
+  if (!displayReady) {
+    Serial.println("[DBG] TFT SPI initialization failed");
+    return;
+  }
+  const unsigned int modeNumber = mode == SPI_MODE3 ? 3 : 0;
+  display.setCursor(12, 16);
+  display.setTextSize(2);
+  display.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+  display.printf("Rev.M TFT SPI mode %u", modeNumber);
+  display.fillRect(12, 52, 96, 24, ST77XX_RED);
+  display.fillRect(112, 52, 96, 24, ST77XX_GREEN);
+  display.fillRect(212, 52, 96, 24, ST77XX_BLUE);
+  Serial.printf("[DBG] Sent TFT RGB test in SPI mode %u. Send 0 or 3 to retry.\n", modeNumber);
 }
 } // namespace
 
 void setup() {
-  // Disable the connected motor before touching sensors.
-  for (uint8_t pin : {13, 14, 15}) {
-    pinMode(pin, OUTPUT);
-    digitalWrite(pin, LOW);
-  }
-  pinMode(LED_BUILTIN, OUTPUT);
-  digitalWrite(LED_BUILTIN, HIGH);
+  RevM::configureOutputs();
+  attachInterrupt(digitalPinToInterrupt(RevM::FAN_TACH), onTachEdge, FALLING);
   Serial.begin(115200);
-  // This diagnostic should also print when a terminal leaves DTR low.
-  Serial.ignoreFlowControl(true);
-  delay(3000); // Bounded startup window for opening a monitor.
-  Serial.println("[DBG] sensor-debug boot; motor OFF");
-  Serial.println("[DBG] MAX31855 begin");
-  Serial.printf("[DBG] MAX31855 library init=%s (not a connection test)\n",
-                thermocouple.begin() ? "ok" : "failed");
-  Wire.setSDA(4);
-  Wire.setSCL(5);
-  Wire.begin();
-  Wire.setClock(100000);
-  Wire.setTimeout(25);
-  scanBus();
-  for (uint8_t address : {0x3C, 0x3D}) {
-    if (!found[address]) continue;
-    Serial.printf("[DBG] OLED begin at 0x%02X\n", address);
-    displayReady = display.begin(SSD1306_SWITCHCAPVCC, address, false, false);
-    if (displayReady) {
-      display.setRotation(2);
-      display.setTextColor(SSD1306_WHITE);
-      display.setTextSize(1);
-    }
-    break;
+  delay(1500);
+  Serial.println("[DBG] Rev.M sensor-debug; Peltier and LEDs disabled");
+  testDisplay(SPI_MODE3);
+  const bool thermocoupleReady = thermocouple.begin();
+  pinMode(RevM::MAX31855_DO, INPUT_PULLUP);
+  Serial.printf("[DBG] MAX31855 init=%s (CLK=%u SO=%u CS=%u)\n",
+                thermocoupleReady ? "ok" : "failed",
+                RevM::MAX31855_CLK, RevM::MAX31855_DO, RevM::MAX31855_CS);
+  i2cReady = RevM::beginI2c();
+  if (i2cReady) {
+    scanBus();
+    Serial.println("[DBG] Send s to scan again");
+  } else {
+    Serial.println("[DBG] I2C initialization failed");
   }
-  Serial.println("[DBG] setup complete; send s to scan again");
+  portENTER_CRITICAL(&tachMutex);
+  tachEdges = 0;
+  lastReport = millis();
+  portEXIT_CRITICAL(&tachMutex);
 }
 
 void loop() {
+  if (Serial.available()) {
+    const int command = Serial.read();
+    if (command == 's' && i2cReady) scanBus();
+    if (command == '0') testDisplay(SPI_MODE0);
+    if (command == '3') testDisplay(SPI_MODE3);
+  }
   const uint32_t now = millis();
-  oxygen.update(now);
-  if (oxygen.readPending()) return;
-  if (Serial.available() && Serial.read() == 's') scanBus();
-  if (airSensor.update(millis())) {
-    const auto air = airSensor.reading(millis());
-    if (isfinite(air.tempAirC)) {
-      Serial.printf("[DBG] SHT3x addr=0x44 humidity=%.2f %%RH temp_air=%.2f C\n",
-                    air.humidity, air.tempAirC);
-    } else {
-      Serial.println("[DBG] SHT3x addr=0x44 humidity=null temp_air=null");
+  if (i2cReady) {
+    oxygen.update(now);
+    airSensor.update(millis());
+  }
+
+  const uint32_t elapsedMs = now - lastReport;
+  if (elapsedMs >= 2000) {
+    lastReport = now;
+    portENTER_CRITICAL(&tachMutex);
+    const uint32_t edges = tachEdges;
+    tachEdges = 0;
+    portEXIT_CRITICAL(&tachMutex);
+
+    const double temperature = thermocouple.readCelsius();
+    const double internal = thermocouple.readInternal();
+    const uint8_t fault = thermocouple.readError();
+    Serial.printf("[DBG] MAX31855 C=%.2f internal=%.2f fault=0x%02X\n",
+                  temperature, internal, fault);
+    Serial.printf("[DBG] MAX31855 SO GPIO%u idle=%d\n", RevM::MAX31855_DO,
+                  gpio_get_level(static_cast<gpio_num_t>(RevM::MAX31855_DO)));
+    Serial.printf("[DBG] Fan TACH GPIO%u: %.2f pulses/s\n",
+                  RevM::FAN_TACH, edges * 1000.0 / elapsedMs);
+
+    if (displayReady) {
+      display.setCursor(12, 100);
+      display.printf("Temp C: %-8.2f", temperature);
+      display.setCursor(12, 130);
+      display.printf("O2 %%: %-8.2f", oxygen.reading(now));
+      display.setCursor(12, 160);
+      display.printf("Fan pulses/s: %-8.2f", edges * 1000.0 / elapsedMs);
+    }
+
+    if (i2cReady) {
+      const auto air = airSensor.reading(now);
+      Serial.printf("[DBG] O2 addr=0x%02X status=%s percent=%.2f\n",
+                    oxygen.address, oxygen.status, oxygen.reading(now));
+      if (isfinite(air.tempAirC)) {
+        Serial.printf("[DBG] SHT3x addr=0x44 moisture=%.2f %%RH temp_air=%.2f C\n",
+                      air.humidity, air.tempAirC);
+      } else {
+        Serial.println("[DBG] SHT3x addr=0x44 moisture=null temp_air=null");
+      }
     }
   }
-  if (now - lastReport < 2000) return;
-  lastReport = now;
-  ledOn = !ledOn;
-  digitalWrite(LED_BUILTIN, ledOn);
-  Serial.printf("\n[DBG] alive ms=%lu DTR=%d motor=OFF\n",
-                static_cast<unsigned long>(now), Serial.dtr());
-  Serial.print("[DBG] I2C ACK:");
-  bool any = false;
-  for (uint8_t address = 1; address < 127; ++address) {
-    if (!found[address]) continue;
-    Serial.printf(" 0x%02X", address);
-    any = true;
-  }
-  if (!any) Serial.print(" none");
-  Serial.println();
-  Serial.println("[DBG] MAX31855 read begin (DO=16 CS=17 CLK=18)");
-  const double temperature = thermocouple.readCelsius();
-  Serial.printf("[DBG] MAX31855 C=%.2f internal=%.2f fault=0x%02X\n",
-                temperature, thermocouple.readInternal(), thermocouple.readError());
-  Serial.printf("[DBG] O2 addr=0x%02X status=%s percent=%.2f\n",
-                oxygen.address, oxygen.status, oxygen.percent);
-  Serial.printf("[DBG] OLED init=%s\n", displayReady ? "ok" : "failed/absent");
-  if (displayReady) {
-    Serial.println("[DBG] OLED draw begin");
-    display.clearDisplay();
-    display.setCursor(0, 0);
-    display.println("SENSOR DEBUG / PWM OFF");
-    display.print("Temp C: "); display.println(temperature, 2);
-    display.print("O2 %: "); display.println(oxygen.percent, 2);
-    display.println(oxygen.status);
-    display.display();
-    Serial.println("[DBG] OLED draw done");
-  }
+  delay(20);
 }

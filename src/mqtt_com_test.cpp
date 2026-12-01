@@ -17,12 +17,11 @@ constexpr const char* mqtt_password = nullptr;
 constexpr char json_payload[] = R"json({
   "is_running": true,
   "temp_pv": 52,
-  
   "temp_sp": 60,
-  "o2_conc":0.5,
+  "o2_conc": 0.5,
   "peltier_pwm": 10,
-  
-  
+  "moisture": 48.5,
+  "temp_air": 22.4
 })json";
 
 constexpr int qos = 1;

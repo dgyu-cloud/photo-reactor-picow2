@@ -2,19 +2,18 @@
 
 #include <stdint.h>
 
-// Integer half-degrees keep knob increments exact.
-struct TemperatureUi {
-  constexpr TemperatureUi(int initialHalfC, int minHalfC, int maxHalfC)
-      : appliedHalfC(initialHalfC), draftHalfC(initialHalfC),
-        minHalfC_(minHalfC), maxHalfC_(maxHalfC) {}
+// Store settings in whole encoder steps (half-degrees or percentage points).
+struct EditableSetting {
+  constexpr EditableSetting(int initial, int minimum, int maximum)
+      : applied(initial), draft(initial), minimum_(minimum), maximum_(maximum) {}
 
-  int appliedHalfC;
-  int draftHalfC;
+  int applied;
+  int draft;
   bool editing = false;
   uint32_t blinkStartedMs = 0;
 
   constexpr void beginEdit(uint32_t now) {
-    draftHalfC = appliedHalfC;
+    draft = applied;
     editing = true;
     blinkStartedMs = now;
   }
@@ -22,26 +21,26 @@ struct TemperatureUi {
   constexpr void turn(int steps, uint32_t now) {
     if (steps == 0) return;
     if (!editing) beginEdit(now);
-    draftHalfC += steps;
-    if (draftHalfC < minHalfC_) draftHalfC = minHalfC_;
-    if (draftHalfC > maxHalfC_) draftHalfC = maxHalfC_;
+    draft += steps;
+    if (draft < minimum_) draft = minimum_;
+    if (draft > maximum_) draft = maximum_;
   }
 
   constexpr bool confirm() {
     if (!editing) return false;
-    appliedHalfC = draftHalfC;
+    applied = draft;
     editing = false;
     return true;
   }
 
-  constexpr double targetC() const { return appliedHalfC * 0.5; }
-  constexpr bool targetVisible(uint32_t now) const {
+  constexpr int displayed() const { return editing ? draft : applied; }
+  constexpr bool visible(uint32_t now) const {
     return !editing || ((now - blinkStartedMs) / 400) % 2 == 0;
   }
 
  private:
-  const int minHalfC_;
-  const int maxHalfC_;
+  const int minimum_;
+  const int maximum_;
 };
 
 // Decode both contacts; contact bounce retraces and cancels partial steps.

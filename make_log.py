@@ -21,7 +21,7 @@ FIELDS = (
     "temp_sp",
     "o2_conc",
     "peltier_pwm",
-    "humidity",
+    "moisture",
     "temp_air",
 )
 
@@ -67,6 +67,8 @@ def on_message(client, userdata, message):
     except (UnicodeDecodeError, json.JSONDecodeError):
         print(f"Invalid MQTT JSON on {message.topic}", file=sys.stderr, flush=True)
         return
+    if isinstance(payload, dict) and "moisture" not in payload and "humidity" in payload:
+        payload["moisture"] = payload["humidity"]
     if not isinstance(payload, dict) or not any(field in payload for field in FIELDS):
         print(f"Invalid telemetry on {message.topic}", file=sys.stderr, flush=True)
         return

@@ -13,8 +13,6 @@ class OxygenSensor {
   const char* status = "starting";
   uint8_t address = 0;
 
-  bool readPending() const { return readPending_; }
-
   double reading(uint32_t now) const {
     constexpr uint32_t MAX_READING_AGE_MS = 2500;
     return now - lastReadingMs <= MAX_READING_AGE_MS ? percent : NAN;
@@ -24,10 +22,10 @@ class OxygenSensor {
   bool update(uint32_t now) {
     if (now - phaseStarted < waitMs) return false;
     if (phase == 0) {
-      // Probe using an actual register write; empty probes are unreliable
-      // with the Arduino Mbed Wire implementation.
+      // Probe using the calibration register that this measurement needs.
       if (!address) {
-        for (uint8_t candidate : {0x73, 0x72, 0x71, 0x70}) {
+        // On Rev.M, PCA9685 responds to ALLCALL 0x70 at power-up.
+        for (uint8_t candidate : {0x73, 0x72, 0x71}) {
           if (selectRegister(candidate, 0x0A)) {
             address = candidate;
             break;
@@ -43,24 +41,12 @@ class OxygenSensor {
       return false;
     }
 
-    if (!readPending_) {
-      // Keep the buffer alive and leave Wire to this transfer until it finishes.
-      if (!Wire.readAsync(address, bytes, phase == 1 ? 2 : 3)) {
-        return fail(now, "I2C read could not start");
-      }
-      readStarted = millis();
-      readPending_ = true;
-      return false;
+    uint8_t bytes[3];
+    const size_t count = phase == 1 ? 2 : 3;
+    if (Wire.requestFrom(address, count) != count) {
+      return fail(now, "I2C read failed");
     }
-
-    if (!Wire.finishedAsync() || !Wire.busIdle()) {
-      constexpr uint32_t READ_TIMEOUT_MS = 10;
-      if (now - readStarted < READ_TIMEOUT_MS) return false;
-      Wire.end(); // Cancels DMA and resets the I2C controller for the next user.
-      Wire.begin();
-      return fail(now, "I2C read timeout");
-    }
-    readPending_ = false;
+    for (size_t index = 0; index < count; ++index) bytes[index] = Wire.read();
 
     if (phase == 1) {
       const uint16_t rawKey = bytes[0] | (uint16_t(bytes[1]) << 8);
@@ -91,10 +77,7 @@ class OxygenSensor {
   uint8_t phase = 0;
   uint32_t phaseStarted = 0;
   uint32_t waitMs = 0;
-  uint32_t readStarted = 0;
   uint32_t lastReadingMs = 0;
-  bool readPending_ = false;
-  uint8_t bytes[3]{};
   double coefficient = 0;
 
   bool selectRegister(uint8_t addr, uint8_t reg) {
@@ -108,7 +91,6 @@ class OxygenSensor {
     status = reason;
     address = 0;
     phase = 0;
-    readPending_ = false;
     phaseStarted = now;
     waitMs = 1000;
     return true;
