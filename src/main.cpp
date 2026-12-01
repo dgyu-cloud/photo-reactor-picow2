@@ -88,6 +88,7 @@ constexpr uint16_t MQTT_PORT = 1883;
 constexpr char MQTT_TOPIC_PREFIX[] = "labauto/pp/photoreactor/";
 constexpr char REACTOR_MAP_PATH[] = "/reactors.ini";
 constexpr size_t MAX_REACTOR_NAME_LENGTH = 32;
+constexpr size_t TELEMETRY_PAYLOAD_SIZE = 224;
 constexpr unsigned long MQTT_PUBLISH_INTERVAL_MS = 5000;
 constexpr unsigned long SERIAL_TELEMETRY_INTERVAL_MS = 5000;
 constexpr unsigned long MQTT_RETRY_INTERVAL_MS = 10000;
@@ -369,7 +370,7 @@ void formatSensorValue(char (&value)[16], double reading) {
   strcpy(value, "null");
 }
 
-int formatTelemetry(char (&payload)[192], const ControlSample &sample, bool hasSample) {
+int formatTelemetry(char (&payload)[TELEMETRY_PAYLOAD_SIZE], const ControlSample &sample, bool hasSample) {
   portENTER_CRITICAL(&sensorMutex);
   const SensorSample sensors = latestSensors;
   portEXIT_CRITICAL(&sensorMutex);
@@ -380,26 +381,31 @@ int formatTelemetry(char (&payload)[192], const ControlSample &sample, bool hasS
   char temperature[16];
   char oxygenValue[16];
   char pwm[16];
+  char ledPwmValue[16];
+  char ductPwmValue[16];
   char tempAir[16];
   char moisture[16];
   formatSensorValue(temperature, controlFresh ? sample.temperatureC : NAN);
   formatSensorValue(oxygenValue, now - sensors.oxygenSampledAt <= SENSOR_SAMPLE_MAX_AGE_MS
       ? sensors.oxygenPercent : NAN);
   formatSensorValue(pwm, controlFresh ? sample.pwmPercent : NAN);
+  formatSensorValue(ledPwmValue, controlFresh ? sample.ledPercent : NAN);
+  formatSensorValue(ductPwmValue, controlFresh ? sample.ductPercent : NAN);
   formatSensorValue(tempAir, air.tempAirC);
   formatSensorValue(moisture, air.humidity);
 
   const int length = snprintf(payload, sizeof(payload),
       "{\"is_running\":%s,\"temp_pv\":%s,\"temp_sp\":%.2f,"
-      "\"o2_conc\":%s,\"peltier_pwm\":%s,\"moisture\":%s,\"temp_air\":%s}",
+      "\"o2_conc\":%s,\"peltier_pwm\":%s,\"moisture\":%s,\"temp_air\":%s,"
+      "\"led_pwm\":%s,\"duct_pwm\":%s}",
       hasSample && sample.isRunning ? "true" : "false", temperature,
       hasSample ? sample.targetC : static_cast<double>(DEFAULT_TARGET_C),
-      oxygenValue, pwm, moisture, tempAir);
+      oxygenValue, pwm, moisture, tempAir, ledPwmValue, ductPwmValue);
   return length > 0 && static_cast<size_t>(length) < sizeof(payload) ? length : 0;
 }
 
 void publishTelemetry(const ControlSample &sample) {
-  char payload[192];
+  char payload[TELEMETRY_PAYLOAD_SIZE];
   const int length = formatTelemetry(payload, sample, true);
   if (!length) {
     if (Serial) Serial.println("[MQTT] Publish failed: JSON formatting error");
@@ -731,7 +737,7 @@ void loop() {
   }
   if (monitorOpen && (!monitorWasOpen || now - lastSerialTelemetryMs >= SERIAL_TELEMETRY_INTERVAL_MS)) {
     lastSerialTelemetryMs = now;
-    char payload[192];
+    char payload[TELEMETRY_PAYLOAD_SIZE];
     if (formatTelemetry(payload, sample, hasSample)) Serial.printf("[DATA] %s %s\n", mqttTopic, payload);
   }
   monitorWasOpen = monitorOpen;
