@@ -105,7 +105,7 @@ QoS 1 with retain disabled. A reconnect resumes with current readings.
 | `temp_sp` | Confirmed setpoint in ?C |
 | `o2_conc` | O? concentration in percent, or `null` on sensor error |
 | `peltier_pwm` | Peltier PWM in percent, or `null` if the control snapshot is stale |
-| `moisture` | SHT3x relative humidity in %RH, or `null` if unavailable |
+| `humidity` | SHT3x relative humidity in %RH, or `null` if unavailable |
 | `temp_air` | Air temperature from the same SHT3x sensor in degrees Celsius, or `null` if unavailable |
 
 ## Sensor diagnostics

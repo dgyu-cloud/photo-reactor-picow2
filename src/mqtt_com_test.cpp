@@ -20,7 +20,7 @@ constexpr char json_payload[] = R"json({
   "temp_sp": 60,
   "o2_conc": 0.5,
   "peltier_pwm": 10,
-  "moisture": 48.5,
+  "humidity": 48.5,
   "temp_air": 22.4
 })json";
 

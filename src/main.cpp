@@ -384,7 +384,7 @@ int formatTelemetry(char (&payload)[TELEMETRY_PAYLOAD_SIZE], const ControlSample
   char ledPwmValue[16];
   char ductPwmValue[16];
   char tempAir[16];
-  char moisture[16];
+  char humidity[16];
   formatSensorValue(temperature, controlFresh ? sample.temperatureC : NAN);
   formatSensorValue(oxygenValue, now - sensors.oxygenSampledAt <= SENSOR_SAMPLE_MAX_AGE_MS
       ? sensors.oxygenPercent : NAN);
@@ -392,15 +392,15 @@ int formatTelemetry(char (&payload)[TELEMETRY_PAYLOAD_SIZE], const ControlSample
   formatSensorValue(ledPwmValue, controlFresh ? sample.ledPercent : NAN);
   formatSensorValue(ductPwmValue, controlFresh ? sample.ductPercent : NAN);
   formatSensorValue(tempAir, air.tempAirC);
-  formatSensorValue(moisture, air.humidity);
+  formatSensorValue(humidity, air.humidity);
 
   const int length = snprintf(payload, sizeof(payload),
       "{\"is_running\":%s,\"temp_pv\":%s,\"temp_sp\":%.2f,"
-      "\"o2_conc\":%s,\"peltier_pwm\":%s,\"moisture\":%s,\"temp_air\":%s,"
+      "\"o2_conc\":%s,\"peltier_pwm\":%s,\"humidity\":%s,\"temp_air\":%s,"
       "\"led_pwm\":%s,\"duct_pwm\":%s}",
       hasSample && sample.isRunning ? "true" : "false", temperature,
       hasSample ? sample.targetC : static_cast<double>(DEFAULT_TARGET_C),
-      oxygenValue, pwm, moisture, tempAir, ledPwmValue, ductPwmValue);
+      oxygenValue, pwm, humidity, tempAir, ledPwmValue, ductPwmValue);
   return length > 0 && static_cast<size_t>(length) < sizeof(payload) ? length : 0;
 }
 
