@@ -25,6 +25,10 @@ static_assert(MIN_TARGET_C <= DEFAULT_TARGET_C && DEFAULT_TARGET_C <= MAX_TARGET
 constexpr unsigned long SAMPLE_INTERVAL_MS = 50;
 constexpr unsigned long DISPLAY_INTERVAL_MS = 100;
 constexpr int ENCODER_DIRECTION = 1; // Set to -1 if clockwise decreases.
+constexpr unsigned long DISPLAY_INTERVAL_MS = 100;
+constexpr unsigned long I2C_TIMEOUT_MS = 10;
+constexpr uint8_t DISPLAY_WIDTH = 128;
+constexpr uint8_t DISPLAY_HEIGHT = 64;
 constexpr unsigned long BUTTON_DEBOUNCE_MS = 30;
 // Startup PWM settings, in percent (0–100).
 constexpr int DEFAULT_LED_PWM_PERCENT = 100;
@@ -538,7 +542,121 @@ void updateControls(unsigned long now) {
       if (setting == &target && setting->draft != setting->applied) integralPercent = 0.0;
       setting->confirm();
     } else {
-      setting->beginEdit(now);
+      ui.beginEdit(now);
+    }
+  }
+}
+
+void drawWifiIcon(bool connected) {
+  constexpr int x = 120;
+  constexpr int y = 11;
+  display.drawCircleHelper(x, y, 7, 0x03, SSD1306_WHITE);
+  display.drawCircleHelper(x, y, 4, 0x03, SSD1306_WHITE);
+  display.drawPixel(x, y - 7, SSD1306_WHITE);
+  display.drawPixel(x, y - 4, SSD1306_WHITE);
+  display.drawPixel(x, y, SSD1306_WHITE);
+  if (!connected) display.drawLine(113, 3, 127, 13, SSD1306_WHITE);
+}
+
+void drawExperimentSpinner(unsigned long now) {
+  constexpr int8_t offsets[][2] = {
+      {0, -6}, {4, -4}, {6, 0}, {4, 4}, {0, 6}, {-4, 4}, {-6, 0}, {-4, -4}
+  };
+  const unsigned int activeDot = now / DISPLAY_INTERVAL_MS % 8;
+  for (unsigned int i = 0; i < 8; ++i) {
+    const int x = 117 + offsets[i][0];
+    const int y = 53 + offsets[i][1];
+    if (i == activeDot) display.fillCircle(x, y, 2, SSD1306_WHITE);
+    else display.drawPixel(x, y, SSD1306_WHITE);
+  }
+}
+
+void writeDisplayFrame() {
+  // SSD1306 horizontal addressing. Stop sending this frame at the first error.
+  constexpr uint8_t addressWindow[] = {
+      0x00, SSD1306_PAGEADDR, 0, DISPLAY_HEIGHT / 8 - 1,
+      SSD1306_COLUMNADDR, 0, DISPLAY_WIDTH - 1};
+  Wire.setClock(400000);
+  Wire.beginTransmission(displayAddress);
+  Wire.write(addressWindow, sizeof(addressWindow));
+  if (Wire.endTransmission() == 0) {
+    const uint8_t *page = display.getBuffer();
+    for (uint8_t index = 0; index < DISPLAY_HEIGHT / 8; ++index, page += DISPLAY_WIDTH) {
+      Wire.beginTransmission(displayAddress);
+      Wire.write(uint8_t{0x40});
+      Wire.write(page, DISPLAY_WIDTH);
+      if (Wire.endTransmission() != 0) break;
+    }
+  }
+  Wire.setClock(100000);
+}
+
+void updateDisplay() {
+  const unsigned long now = millis();
+  if (!displayAddress || now - lastDisplayMs < DISPLAY_INTERVAL_MS) return;
+  ControlSample sample;
+  if (!copyControlSample(sample)) return;
+  const bool controlFresh = controlSampleIsFresh(sample, millis());
+  lastDisplayMs = now;
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.drawFastVLine(64, 0, 64, SSD1306_WHITE);
+  display.drawFastHLine(0, 31, 128, SSD1306_WHITE);
+  display.drawRect(sample.experimentSelected ? 64 : 0, 31,
+                   sample.experimentSelected ? 64 : 65, 33, SSD1306_WHITE);
+  const auto printReading = [](double reading, int16_t x, int16_t y, int decimals) {
+    char value[16];
+    if (isfinite(reading)) {
+      snprintf(value, sizeof(value), "%.*f", decimals, reading);
+    } else {
+      strcpy(value, "ERROR");
+    }
+    display.setTextSize(strlen(value) <= 5 ? 2 : 1);
+    display.setCursor(x, y);
+    display.print(value);
+  };
+  display.setTextSize(1);
+  display.setCursor(3, 3);
+  display.print("CURRENT C");
+  printReading(controlFresh ? sample.temperatureC : NAN, 3, 13, 1);
+
+  display.setTextSize(1);
+  display.setCursor(3, 35);
+  display.print("TARGET C");
+  if (sample.targetVisible || !controlFresh) {
+    printReading(controlFresh ? sample.displayedTargetC : sample.targetC, 3, 45, 1);
+  }
+
+  display.setTextSize(1);
+  display.setCursor(68, 3);
+  display.print("O2 (%)");
+  printReading(oxygen.reading(now), 68, 13, 2);
+  drawWifiIcon(wifiConnected);
+
+  display.setTextSize(1);
+  display.setCursor(68, 35);
+  display.print("EXPERIMENT");
+  display.setTextSize(1, 2);
+  display.setCursor(68, 45);
+  display.print(controlFresh ? (sample.isRunning ? "ON EXP" : "OFF EXP") : "ERROR");
+  if (controlFresh && sample.isRunning) drawExperimentSpinner(now);
+  writeDisplayFrame();
+}
+
+void setupDisplay() {
+  // SSD1306 begin() does not test for a connected panel. Probe first.
+  for (const uint8_t address : {0x3C, 0x3D}) {
+    Wire.beginTransmission(address);
+    // Mbed Wire probes an empty write using a read, unsupported by some
+    // OLEDs. Send a valid display-off command to check the write ACK instead.
+    Wire.write(0x00);
+    Wire.write(SSD1306_DISPLAYOFF);
+    if (Wire.endTransmission() == 0 &&
+        display.begin(SSD1306_SWITCHCAPVCC, address, false, false)) {
+      displayAddress = address;
+      display.setRotation(0);
+      display.setTextWrap(false);
+      return;
     }
   }
 }
@@ -646,18 +764,8 @@ void setup() {
   ductFanRpmWindowStartedMs = millis();
   attachInterrupt(digitalPinToInterrupt(RevM::FAN_TACH), ductFanTachFalling, FALLING);
   Serial.begin(115200);
-  // USB can remain connected even when the host application stops reading.
-  // Drop logs when the TX buffer fills so the local loop can keep running.
-  Serial.setTxTimeoutMs(0);
-  i2cReady = RevM::beginI2c();
-  peltierReady = ledcAttach(RevM::PELTIER_RPWM, 1000, 8);
-  ductReady = ledcAttach(RevM::FAN_PWM, DUCT_PWM_HZ, 8);
-  updateDuctPwm(DEFAULT_DUCT_FAN_PWM_PERCENT);
-  snprintf(chipId, sizeof(chipId), "%012llX",
-           static_cast<unsigned long long>(ESP.getEfuseMac()) & 0xFFFFFFFFFFFFULL);
-  loadConfiguration();
-  controlReady = xTaskCreatePinnedToCore(controlTask, "temperature", 4096, nullptr, 2,
-                                       nullptr, ARDUINO_RUNNING_CORE) == pdPASS;
+  Wire.begin();
+  Wire.setTimeout(I2C_TIMEOUT_MS, true);
   setupDisplay();
 
   if (!MQTT_ENABLED) return;
