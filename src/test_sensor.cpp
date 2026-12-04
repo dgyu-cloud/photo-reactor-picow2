@@ -1,18 +1,22 @@
 #include <Arduino.h>
+#include <DHT.h>
 #include <MQTT.h>
 #include <WiFi.h>
 #include <Wire.h>
 #include <atomic>
+#include <cmath>
 #include <driver/gpio.h>
 #include <esp_wifi.h>
 
 namespace {
 constexpr uint8_t SDA_PIN = 4;
 constexpr uint8_t SCL_PIN = 5;
+constexpr uint8_t DHT22_PIN = 21;
 constexpr uint8_t SHT3X_ADDRESSES[] = {0x44, 0x45};
 constexpr uint8_t PELTIER_ENABLE_PIN = 2;
 constexpr uint8_t LED_OUTPUT_ENABLE_PIN = 13;
 constexpr unsigned long SAMPLE_INTERVAL_MS = 5000;
+constexpr unsigned long DHT22_STARTUP_MS = 2000;
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 10000;
 constexpr char WIFI_SSID[] = "VORONOI_7F";
 constexpr char WIFI_PASSWORD[] = "qhfhshdl0!";
@@ -21,7 +25,8 @@ constexpr uint16_t MQTT_PORT = 1883;
 constexpr char TOPIC_PREFIX[] = "labauto/pp/photoreactor/sensor-test-";
 
 WiFiClient transport;
-MQTTClient mqtt(128);
+MQTTClient mqtt(256);
+DHT dht(DHT22_PIN, DHT22);
 char mqttClientId[sizeof("sensor-test-") + 12];
 char mqttTopic[sizeof(TOPIC_PREFIX) + 12];
 bool i2cReady = false;
@@ -91,13 +96,23 @@ const char *measure(double &temperature, double &humidity) {
 void measureAndPublish() {
   double temperature = 0.0;
   double humidity = 0.0;
-  char payload[64];
+  const float dhtHumidity = dht.readHumidity();
+  char ductPwmValue[16] = "null";
+  if (std::isfinite(dhtHumidity)) {
+    snprintf(ductPwmValue, sizeof(ductPwmValue), "%.1f", dhtHumidity);
+  } else {
+    Serial.println("[DHT22] Humidity read failed");
+  }
+
+  char payload[96];
   if (const char *error = measure(temperature, humidity)) {
     Serial.printf("[SHT3X] %s\n", error);
-    snprintf(payload, sizeof(payload), "{\"is_running\":false,\"temp_air\":null,\"humidity\":null}");
+    snprintf(payload, sizeof(payload),
+             "{\"is_running\":false,\"temp_air\":null,\"humidity\":null,\"duct_pwm\":%s}", ductPwmValue);
   } else {
-    snprintf(payload, sizeof(payload), "{\"is_running\":false,\"temp_air\":%.2f,\"humidity\":%.2f}",
-             temperature, humidity);
+    snprintf(payload, sizeof(payload),
+             "{\"is_running\":false,\"temp_air\":%.2f,\"humidity\":%.2f,\"duct_pwm\":%s}",
+             temperature, humidity, ductPwmValue);
   }
 
   Serial.printf("[MQTT] Attempt %s %s\n", mqttTopic, payload);
@@ -146,6 +161,7 @@ void setup() {
 
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
+  dht.begin();
   i2cReady = Wire.begin(SDA_PIN, SCL_PIN, 100000);
   Wire.setTimeOut(25);
 
@@ -168,7 +184,7 @@ void setup() {
 }
 
 void loop() {
-  static unsigned long lastSampleMs = millis() - SAMPLE_INTERVAL_MS;
+  static unsigned long lastSampleMs = millis() - (SAMPLE_INTERVAL_MS - DHT22_STARTUP_MS);
   const unsigned long now = millis();
   if (now - lastSampleMs >= SAMPLE_INTERVAL_MS) {
     lastSampleMs = now;
