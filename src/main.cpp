@@ -34,7 +34,7 @@ constexpr uint8_t ENCODER_DT_PIN = 7;
 constexpr uint8_t ENCODER_SW_PIN = 8;
 constexpr int ENCODER_DIRECTION = 1; // Set to -1 if clockwise decreases.
 constexpr unsigned long DISPLAY_INTERVAL_MS = 100;
-constexpr unsigned long I2C_WRITE_TIMEOUT_MS = 10;
+constexpr unsigned long I2C_TIMEOUT_MS = 10;
 constexpr uint8_t DISPLAY_WIDTH = 128;
 constexpr uint8_t DISPLAY_HEIGHT = 64;
 constexpr unsigned long BUTTON_DEBOUNCE_MS = 30;
@@ -393,8 +393,6 @@ void updateDisplay() {
 }
 
 void setupDisplay() {
-  Wire.begin();
-  Wire.setTimeout(I2C_WRITE_TIMEOUT_MS, true);
   // SSD1306 begin() does not test for a connected panel. Probe first.
   for (const uint8_t address : {0x3C, 0x3D}) {
     Wire.beginTransmission(address);
@@ -446,6 +444,8 @@ double calculatePid(double temperatureC, double dtSeconds) {
 
 void setup() {
   Serial.begin(115200);
+  Wire.begin();
+  Wire.setTimeout(I2C_TIMEOUT_MS, true);
   setupDisplay();
   const char *chipId = rp2040.getChipID();
   configureMqttTopic(chipId);

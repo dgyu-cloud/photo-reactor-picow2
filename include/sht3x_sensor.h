@@ -17,9 +17,11 @@ class Sht3xSensor {
   // Call only when the shared I2C bus is free. True on a completed attempt.
   bool update(uint32_t now) {
     if (!converting) {
-      if (attempted && now - lastAttemptMs < SAMPLE_INTERVAL_MS) return false;
+      if (attempted && now - lastAttemptMs < attemptIntervalMs) return false;
       attempted = true;
       lastAttemptMs = now;
+      // An absent or failing sensor should only occasionally use the shared bus.
+      attemptIntervalMs = RETRY_INTERVAL_MS;
       Wire.beginTransmission(ADDRESS);
       Wire.write(uint8_t{0x24});
       Wire.write(uint8_t{0x00}); // High repeatability, no clock stretching.
@@ -45,12 +47,14 @@ class Sht3xSensor {
     latest = {-45.0 + 175.0 * rawTemp / 65535.0,
               100.0 * rawHumidity / 65535.0};
     lastReadingMs = millis();
+    attemptIntervalMs = SAMPLE_INTERVAL_MS;
     return true;
   }
 
  private:
   static constexpr uint8_t ADDRESS = 0x44;
   static constexpr uint32_t SAMPLE_INTERVAL_MS = 1000;
+  static constexpr uint32_t RETRY_INTERVAL_MS = 5000;
   static constexpr uint32_t CONVERSION_MS = 20;
   static constexpr uint32_t MAX_READING_AGE_MS = 2500;
 
@@ -68,6 +72,7 @@ class Sht3xSensor {
   Reading latest;
   uint32_t lastReadingMs = 0;
   uint32_t lastAttemptMs = 0;
+  uint32_t attemptIntervalMs = SAMPLE_INTERVAL_MS;
   uint32_t conversionStartedMs = 0;
   bool attempted = false;
   bool converting = false;

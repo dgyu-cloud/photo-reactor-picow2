@@ -60,6 +60,10 @@ QoS 1 with retain disabled. A reconnect resumes with current readings.
 | `humidity` | SHT3x relative humidity in %RH, or `null` if unavailable |
 | `temp_air` | SHT3x air temperature in degrees Celsius, or `null` if unavailable |
 
+The SHT3x shares SDA/SCL with the other I2C devices. If it is missing or a
+read fails, MQTT continues publishing with `null` for both SHT3x fields.
+`make_log.py` records those values as empty CSV cells.
+
 ## Sensor diagnostics
 
 The separate `sensor-debug` environment probes the sensors and OLED with motor
