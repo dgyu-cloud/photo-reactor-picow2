@@ -11,6 +11,10 @@
 namespace {
 constexpr uint8_t SDA_PIN = 4;
 constexpr uint8_t SCL_PIN = 5;
+// Separate I2C controller for the SEN0322; leave the SHT3x bus unchanged.
+constexpr uint8_t O2_SDA_PIN = 40;
+constexpr uint8_t O2_SCL_PIN = 41;
+constexpr uint8_t O2_ADDRESSES[] = {0x73, 0x72, 0x71, 0x70};
 constexpr uint8_t DHT22_PIN = 21;
 constexpr uint8_t SHT3X_ADDRESSES[] = {0x44, 0x45};
 constexpr uint8_t PELTIER_ENABLE_PIN = 2;
@@ -26,10 +30,13 @@ constexpr char TOPIC_PREFIX[] = "labauto/pp/photoreactor/sensor-test-";
 
 WiFiClient transport;
 MQTTClient mqtt(256);
+TwoWire oxygenWire(1);
 DHT dht(DHT22_PIN, DHT22);
 char mqttClientId[sizeof("sensor-test-") + 12];
 char mqttTopic[sizeof(TOPIC_PREFIX) + 12];
 bool i2cReady = false;
+bool oxygenI2cReady = false;
+uint8_t oxygenAddress = 0;
 uint8_t sht3xAddress = 0;
 std::atomic<uint8_t> wifiDisconnectReason{0};
 
@@ -93,9 +100,58 @@ const char *measure(double &temperature, double &humidity) {
   return nullptr;
 }
 
+const char *measureOxygen(double &percent) {
+  if (!oxygenI2cReady) return "I2C initialization failed";
+  if (oxygenAddress == 0) {
+    for (uint8_t address : O2_ADDRESSES) {
+      oxygenWire.beginTransmission(address);
+      const uint8_t result = oxygenWire.endTransmission();
+      Serial.printf("[O2 I2C] Probe 0x%02X result=%u\n", address, result);
+      if (result == 0) {
+        oxygenAddress = address;
+        break;
+      }
+    }
+  }
+  if (oxygenAddress == 0) return "No response at 0x70 through 0x73";
+
+  // SEN0322 stored calibration key, followed by one oxygen measurement.
+  // Register timing/decoding follows DFRobot_OxygenSensor; no calibration writes.
+  auto readRegister = [](uint8_t reg, unsigned long waitMs, uint8_t *bytes, size_t count) {
+    oxygenWire.beginTransmission(oxygenAddress);
+    oxygenWire.write(reg);
+    if (oxygenWire.endTransmission() != 0) return false;
+    delay(waitMs);
+    if (oxygenWire.requestFrom(oxygenAddress, count) != count) return false;
+    for (size_t i = 0; i < count; ++i) bytes[i] = static_cast<uint8_t>(oxygenWire.read());
+    return true;
+  };
+
+  uint8_t key[2];
+  uint8_t data[3];
+  if (!readRegister(0x0A, 50, key, sizeof(key)) ||
+      !readRegister(0x03, 100, data, sizeof(data))) {
+    oxygenAddress = 0;
+    return "I2C register read failed";
+  }
+  const uint16_t rawKey = key[0] | (static_cast<uint16_t>(key[1]) << 8);
+  const double coefficient = rawKey ? rawKey / 1000.0 : 20.9 / 120.0;
+  const double value = coefficient * (data[0] + data[1] / 10.0 + data[2] / 100.0);
+  if (!std::isfinite(value) || value < 0.0 || value > 25.0) return "Out of range";
+  percent = value;
+  return nullptr;
+}
+
 void measureAndPublish() {
   double temperature = 0.0;
   double humidity = 0.0;
+  double oxygenPercent = 0.0;
+  char oxygenValue[16] = "null";
+  if (const char *error = measureOxygen(oxygenPercent)) {
+    Serial.printf("[O2] %s\n", error);
+  } else {
+    snprintf(oxygenValue, sizeof(oxygenValue), "%.2f", oxygenPercent);
+  }
   const float dhtHumidity = dht.readHumidity();
   char ductPwmValue[16] = "null";
   if (std::isfinite(dhtHumidity)) {
@@ -104,15 +160,16 @@ void measureAndPublish() {
     Serial.println("[DHT22] Humidity read failed");
   }
 
-  char payload[96];
+  char payload[160];
   if (const char *error = measure(temperature, humidity)) {
     Serial.printf("[SHT3X] %s\n", error);
     snprintf(payload, sizeof(payload),
-             "{\"is_running\":false,\"temp_air\":null,\"humidity\":null,\"duct_pwm\":%s}", ductPwmValue);
+             "{\"is_running\":false,\"temp_air\":null,\"humidity\":null,\"duct_pwm\":%s,\"o2_conc\":%s}",
+             ductPwmValue, oxygenValue);
   } else {
     snprintf(payload, sizeof(payload),
-             "{\"is_running\":false,\"temp_air\":%.2f,\"humidity\":%.2f,\"duct_pwm\":%s}",
-             temperature, humidity, ductPwmValue);
+             "{\"is_running\":false,\"temp_air\":%.2f,\"humidity\":%.2f,\"duct_pwm\":%s,\"o2_conc\":%s}",
+             temperature, humidity, ductPwmValue, oxygenValue);
   }
 
   Serial.printf("[MQTT] Attempt %s %s\n", mqttTopic, payload);
@@ -164,6 +221,10 @@ void setup() {
   dht.begin();
   i2cReady = Wire.begin(SDA_PIN, SCL_PIN, 100000);
   Wire.setTimeOut(25);
+  oxygenI2cReady = oxygenWire.begin(O2_SDA_PIN, O2_SCL_PIN, 100000);
+  oxygenWire.setTimeOut(25);
+  Serial.printf("[O2 I2C] SDA=%u SCL=%u ready=%s\n", O2_SDA_PIN, O2_SCL_PIN,
+                oxygenI2cReady ? "yes" : "no");
 
   const auto chipId = static_cast<unsigned long long>(ESP.getEfuseMac() & 0xffffffffffffULL);
   snprintf(mqttClientId, sizeof(mqttClientId), "sensor-test-%012llX", chipId);
